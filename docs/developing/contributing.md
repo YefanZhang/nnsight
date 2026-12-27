@@ -99,6 +99,7 @@ laid out one file per concept:
 | `modeling/tp/` | `tests/test_tensor_parallel_rules.py`, `python -m pytest tests/tp/` (needs transformers >= 5.23) |
 | anything you deprecate | `tests/test_deprecations.py` |
 | `intervention/backends/remote.py` | `tests/test_remote_backend.py`, `tests/test_serialization.py` (`remote="local"`) |
+| `modeling/vllm/sink.py` | `tests/test_sink.py` (CPU) |
 | `modeling/vllm/` | `python -m pytest tests/vllm/` (needs GPU + `vllm`) |
 
 A PR merges fastest when it fixes or adds one thing, ships a test that fails before
