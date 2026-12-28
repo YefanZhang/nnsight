@@ -33,6 +33,7 @@ import torch
 from vllm import envs
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.tokenizers import cached_tokenizer_from_config
+from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 
@@ -59,11 +60,10 @@ class Request:
     the external id; both spellings are parsed here once. ``mediator`` is the
     traced worker, if the request is an nnsight trace; ``copies`` are the
     registered blocks' per-request workers, moved to ``harvested`` once the
-    request is over; ``error`` is a payload that failed to deserialize; ``eos``
-    is the token id that ends the request (see ``_finish_erred``).
+    request is over; ``error`` is a payload that failed to deserialize.
     """
 
-    __slots__ = ("id", "stem", "engine_id", "index", "mediator", "copies", "harvested", "error", "eos")
+    __slots__ = ("id", "stem", "engine_id", "index", "mediator", "copies", "harvested", "error")
 
     def __init__(self, request_id: str) -> None:
         self.id = request_id
@@ -82,7 +82,6 @@ class Request:
         self.copies: dict[str, Any] = {}
         self.harvested: dict[str, dict] = {}
         self.error: dict | None = None
-        self.eos: int | None = None
 
     def named(self, ids) -> bool:
         """Whether ``ids`` (the engine's, or the scheduler's) name this request."""
@@ -205,7 +204,6 @@ class Requests:
                 continue
             request = self.requests[data.req_id] = Request(data.req_id)
             params = data.sampling_params
-            request.eos = None if params is None else params.eos_token_id
             extra_args = getattr(params, "extra_args", None) or {}
             # Which installed blocks this request runs: all of them, unless it
             # named the ones it wants — then those, plus every block installed
@@ -321,8 +319,8 @@ class Requests:
                     mediator.start(interleaver)
                 except Exception as exception:
                     # A block that errors before it first parks (a bad line at
-                    # the top) is deferred like one that errors mid-run; the
-                    # runner's _finish_erred ends it.
+                    # the top) is deferred like one that errors mid-run, and
+                    # ends its request the same way (see `sample_tokens`).
                     if not interleaver.defer_exceptions:
                         raise
                     mediator.exception = exception
@@ -620,34 +618,34 @@ class NNsightGPUModelRunner(GPUModelRunner):
                 model, sampler_output.sampled_token_ids
             )
 
-        self._finish_erred(sampler_output)
         return output
 
-    def _finish_erred(self, sampler_output: Any) -> None:
-        """End any request whose worker raised — a ``tracer.stop()`` or a real error.
+    def sample_tokens(self, *args: Any, **kwargs: Any) -> Any:
+        """Name on the step's output the requests whose block ``tracer.stop()``-ed or raised.
 
-        vLLM decides a request is done from the token it just sampled, so such a
-        request is retired by forcing its sampled token to the end-of-sequence id the
-        scheduler's stop check compares against — the request's own
-        ``sampling_params.eos_token_id``, kept as ``Request.eos`` — which then finishes it. Whether the
-        exception was an intentional stop or a real error only decides if it is
-        re-raised at the client (see [`nnsight.intervention.errors`][nnsight.intervention.errors]). Only a
-        request's traced worker ends it — a registered copy's error stays its own — so
-        they are found on the tracked requests; its row in this step's output is
-        its ``batch_group``, which [`Requests.unflatten`][nnsight.modeling.vllm.model_runners.GPUModelRunner.Requests.unflatten] set.
-
-        An end-of-sequence token finishes a request whatever its ``min_tokens``.
-        A request with no eos id — ``ignore_eos`` clears it — has nothing to force: it
-        runs to ``max_tokens``, where it finishes naturally and its error is surfaced
-        then; forcing a stop there would need vLLM's own abort, which does not surface
-        a finished output on the synchronous engine.
+        The scheduler ends them as it takes that output (see
+        [`nnsight.modeling.vllm.scheduler`][nnsight.modeling.vllm.scheduler]).
+        Whether the exception was an intentional stop or a real error only decides
+        if it is re-raised at the client (see [`nnsight.intervention.errors`][nnsight.intervention.errors]).
+        Only a request's traced worker ends it — a registered copy's error stays
+        its own.
         """
-        for request in self.nnsight_requests.requests.values():
-            mediator = request.mediator
-            if mediator is None or mediator.exception is None or mediator.batch_group is None:
-                continue
-            if request.eos is not None:
-                sampler_output.sampled_token_ids[mediator.batch_group[0]] = request.eos
+        output = super().sample_tokens(*args, **kwargs)
+        if output is None:
+            return output
+        stopped = [
+            request.id
+            for request in self.nnsight_requests.requests.values()
+            if request.mediator is not None
+            and request.mediator.exception is not None
+            # Scheduled this step.
+            and request.mediator.batch_group is not None
+        ]
+        if stopped:
+            # An asynchronous output is filled in later, into the object it holds.
+            target = output.model_runner_output if isinstance(output, AsyncOutput) else output
+            target.nnsight_stopped = stopped
+        return output
 
     def collect_nnsight(
         self,

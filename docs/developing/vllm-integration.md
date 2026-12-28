@@ -3,7 +3,7 @@ title: vLLM Integration Internals
 one_liner: How NNsight injects interventions into vLLM's worker processes via SamplingParams.extra_args, serves forward/logits/sampling values to them, and streams sync/async/served results.
 tags: [internals, dev]
 related: [docs/developing/serialization.md, docs/developing/batching-internals.md, docs/developing/adding-a-new-runtime.md]
-sources: [src/nnsight/modeling/vllm/vllm.py, src/nnsight/modeling/vllm/batching.py, src/nnsight/modeling/vllm/async_backend.py, src/nnsight/modeling/vllm/tracer.py, src/nnsight/modeling/vllm/engines/engine.py, src/nnsight/modeling/vllm/model_runners/GPUModelRunner.py, src/nnsight/modeling/vllm/workers/GPUWorker.py, src/nnsight/modeling/vllm/serve/]
+sources: [src/nnsight/modeling/vllm/vllm.py, src/nnsight/modeling/vllm/batching.py, src/nnsight/modeling/vllm/async_backend.py, src/nnsight/modeling/vllm/tracer.py, src/nnsight/modeling/vllm/engines/engine.py, src/nnsight/modeling/vllm/model_runners/GPUModelRunner.py, src/nnsight/modeling/vllm/scheduler.py, src/nnsight/modeling/vllm/workers/GPUWorker.py, src/nnsight/modeling/vllm/serve/]
 ---
 
 # vLLM Integration Internals
@@ -109,8 +109,27 @@ Re-entering the interleaver after the forward restarts nothing:
 `Interleaver.__enter__` skips any worker that already has a greenlet, and a finished
 one is parked nowhere, so only blocks still waiting are served. Errors are deferred
 per request (`interleaver.defer_exceptions = True`) and surfaced to the client via
-`raise_deferred`; a `tracer.stop()` is silent control flow. `_finish_erred`
-retires an erred/stopped request by forcing its next token to EOS.
+`raise_deferred`; a `tracer.stop()` is silent control flow.
+
+## Ending a stopped request
+
+A `tracer.stop()` or an error in a block ends its request, and only the scheduler can
+do that: its `Request` objects live in the engine core, and a worker in another process
+holds copies. The `sample_tokens` override (`GPUModelRunner.py`) sets
+`nnsight_stopped`, a list of request ids, on the step's `ModelRunnerOutput`, which
+already travels back to the scheduler. `scheduler.py` supplies a scheduler that
+finishes those requests as it takes the output (`finish_reason` is `stop`, unless vLLM
+ended the request on the same step for its own reason), whatever their `ignore_eos` or
+`min_tokens`. The token sampled on that step stays in the request's output.
+
+`_load` passes `scheduler.scheduler` as vLLM's `scheduler_cls`. That bypasses vLLM's
+own choice of scheduler, so the factory makes it again in the engine core, from
+`async_scheduling` and whether the model is a diffusion one, and subclasses the
+result. A caller's `scheduler_cls` is subclassed instead. vLLM logs that a custom
+scheduler class is in use; the interface is not public, and the method overridden
+(`_update_request_with_output`) has to be checked when the vLLM pin moves.
+
+Not covered by a test: the Ray executors, preemption, `n > 1` and pipeline parallelism.
 
 ## Continuous batching & the `Requests` helper
 

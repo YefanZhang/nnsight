@@ -464,7 +464,7 @@ class TestEarlyStop:
 
     @torch.no_grad()
     def test_stop_finishes_the_request_under_min_tokens(self, vllm_gpt2, MSG_prompt):
-        # The forced end-of-sequence ends a request whatever its min_tokens.
+        # A stop ends a request whatever its min_tokens.
         with vllm_gpt2.trace(
             MSG_prompt, temperature=0.0, top_p=1, max_tokens=40, min_tokens=4
         ) as tracer:
@@ -477,23 +477,35 @@ class TestEarlyStop:
         assert len(cache["model.transformer.h.0"]) < 4
 
     @torch.no_grad()
-    def test_stop_under_ignore_eos_runs_to_max_tokens(self, vllm_gpt2, MSG_prompt):
-        # ignore_eos is the residual: forcing EOS can't retire the request, so it runs
-        # the full max_tokens. The stop is control flow, so no error surfaces and the
-        # engine stays healthy.
+    def test_stop_finishes_the_request_under_ignore_eos(self, vllm_gpt2, MSG_prompt):
         with vllm_gpt2.trace(
-            MSG_prompt, temperature=0.0, top_p=1, max_tokens=6, ignore_eos=True
+            MSG_prompt, temperature=0.0, top_p=1, max_tokens=20, ignore_eos=True
         ) as tracer:
             cache = tracer.cache(modules=[vllm_gpt2.transformer.h[0]])
-            for it in tracer.iter[:6]:
+            for it in tracer.iter[:20]:
                 vllm_gpt2.logits
                 if it == 1:
                     tracer.stop()
 
-        assert len(cache["model.transformer.h.0"]) == 6
-        with vllm_gpt2.trace(MSG_prompt, temperature=0.0, top_p=1):
-            logits = vllm_gpt2.logits.save()
-        assert vllm_gpt2.tokenizer.decode(logits.argmax(dim=-1)) == " New"
+        # Under async scheduling one more step is laid out before the stop is seen.
+        assert len(cache["model.transformer.h.0"]) <= 3
+
+    @torch.no_grad()
+    def test_stop_finishes_only_its_own_request(self, vllm_gpt2, MSG_prompt, ET_prompt):
+        with vllm_gpt2.trace(temperature=0.0, top_p=1) as tracer:
+            with tracer.invoke(MSG_prompt, max_tokens=8, ignore_eos=True):
+                cache = tracer.cache(modules=[vllm_gpt2.transformer.h[0]])
+                for it in tracer.iter[:8]:
+                    vllm_gpt2.logits
+                    if it == 1:
+                        tracer.stop()
+            with tracer.invoke(ET_prompt, max_tokens=8, ignore_eos=True):
+                steps = list().save()
+                for _ in tracer.iter[:8]:
+                    steps.append(vllm_gpt2.logits.argmax(dim=-1))
+
+        assert len(cache["model.transformer.h.0"]) <= 3
+        assert len(steps) == 8
 
     @torch.no_grad()
     def test_engine_healthy_after_stop(self, vllm_gpt2, ET_prompt):
