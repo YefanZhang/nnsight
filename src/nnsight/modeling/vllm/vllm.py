@@ -356,6 +356,15 @@ class VLLM(Remotable):
         # submitted and cannot flag, and only the engine's scheduler decides. So
         # off unless asked for; editing an engine that has it on warns.
         kwargs.setdefault("enable_prefix_caching", False)
+        # The scheduler is what ends a request whose block stopped or raised (see
+        # `.scheduler`). A caller's own `scheduler_cls` is the class it extends.
+        scheduler_cls = kwargs.pop("scheduler_cls", None)
+        if scheduler_cls is not None:
+            kwargs["additional_config"] = {
+                **(kwargs.get("additional_config") or {}),
+                "nnsight_scheduler_cls": scheduler_cls,
+            }
+        kwargs["scheduler_cls"] = "nnsight.modeling.vllm.scheduler.scheduler"
 
         if self.taps:
             # vLLM's breakable graphs are what let a Python callable run at a

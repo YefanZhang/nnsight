@@ -172,7 +172,8 @@ with model.trace(PROMPT, max_tokens=10) as tracer:
 #### A loop that outruns the request
 
 `max_tokens` is a cap, not a promise: EOS, a `stop` string, `stop_token_ids` or a `tracer.stop()`
-elsewhere end a request early, and a `tracer.iter` loop that asked for more steps is cut short
+elsewhere end a request early (a `tracer.stop()` or an error in a block even under `ignore_eos=True`
+or `min_tokens`), and a `tracer.iter` loop that asked for more steps is cut short
 there, as described in [iteration.md](../usage/iteration.md). On vLLM the warning is emitted in the
 EngineCore subprocess (see [Where an error comes from](#where-an-error-comes-from)), so nothing in
 your process says so:
